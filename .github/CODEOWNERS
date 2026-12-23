@@ -1,0 +1,5 @@
+# CODEOWNERS — every PR requires approval from full-access team
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default: all files require full-access team approval
+*   @Insight-Ag/full-access
