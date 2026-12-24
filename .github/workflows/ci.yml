@@ -12,14 +12,10 @@ jobs:
     runs-on: [self-hosted, macOS, insight-mini]
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Install ruff
-        run: pip install ruff
+        run: pip3 install ruff
       - name: Run ruff lint
-        run: ruff check .
+        run: python3 -m ruff check .
 
   test:
     name: Test
@@ -27,14 +23,10 @@ jobs:
     needs: lint
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip3 install -r requirements.txt pytest
       - name: Run tests
-        run: pytest test_app.py -v --tb=short
+        run: python3 -m pytest test_app.py -v --tb=short
 
   deploy:
     name: Deploy
@@ -44,15 +36,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: pip install -r requirements.txt gunicorn
-      - name: Deploy app to port 8888 (CF Tunnel apptest-mini)
+        run: pip3 install -r requirements.txt gunicorn
+      - name: Deploy app to port 8888 (CF Tunnel apptest-mini.insightag.com.br)
         run: |
           pkill -f "gunicorn.*app:app" || true
           sleep 1
-          nohup gunicorn -w 2 -b 0.0.0.0:8888 --timeout 30 app:app > /tmp/apptest-deploy.log 2>&1 &
+          nohup python3 -m gunicorn -w 2 -b 0.0.0.0:8888 --timeout 30 app:app > /tmp/apptest-deploy.log 2>&1 &
           sleep 3
           curl -sf http://localhost:8888/health && echo "Deploy OK on :8888"
-      - name: Smoke test
+      - name: Smoke test HTTP 200
         run: |
           STATUS=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:8888/)
           [ "$STATUS" = "200" ] && echo "Smoke OK: HTTP $STATUS" || { echo "FAIL: HTTP $STATUS"; exit 1; }
