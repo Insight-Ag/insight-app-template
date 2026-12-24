@@ -1,4 +1,5 @@
 import pytest
+
 from app import app
 
 
@@ -10,13 +11,14 @@ def client():
 
 
 def test_hello(client):
-    r = client.get("/")
-    assert r.status_code == 200
-    data = r.get_json()
+    rv = client.get("/")
+    assert rv.status_code == 200
+    data = rv.get_json()
     assert data["status"] == "ok"
 
 
 def test_health(client):
-    r = client.get("/health")
-    assert r.status_code == 200
-    assert r.get_json()["status"] == "healthy"
+    rv = client.get("/health")
+    assert rv.status_code == 200
+    data = rv.get_json()
+    assert data["status"] == "healthy"
