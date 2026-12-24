@@ -39,13 +39,18 @@ jobs:
         run: pip3 install -r requirements.txt gunicorn
       - name: Deploy app to port 8888 (CF Tunnel apptest-mini.insightag.com.br)
         run: |
+          # Kill existing gunicorn on port 8888
           pkill -f "gunicorn.*app:app" || true
           sleep 1
-          nohup python3 -m gunicorn -w 2 -b 0.0.0.0:8888 --timeout 30 app:app > /tmp/apptest-deploy.log 2>&1 &
+          # Start as daemon so it survives after runner step exits
+          python3 -m gunicorn -w 2 -b 0.0.0.0:8888 --timeout 30 \
+            --daemon --pid /tmp/apptest.pid \
+            --access-logfile /tmp/apptest-access.log \
+            --error-logfile /tmp/apptest-error.log \
+            app:app
           sleep 3
           curl -sf http://localhost:8888/health && echo "Deploy OK on :8888"
       - name: Smoke test HTTP 200
         run: |
           STATUS=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:8888/)
-          [ "$STATUS" = "200" ] && echo "Smoke OK: HTTP $STATUS" || { echo "FAIL: HTTP $STATUS"; exit 1; }
-
+          [ "$STATUS" = "200" ] && echo "Smoke OK: HTTP $STATUS" || { echo "FAIL: HTTP $STATUS"; cat /tmp/apptest-error.log; exit 1; }
