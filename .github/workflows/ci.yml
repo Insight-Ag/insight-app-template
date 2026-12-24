@@ -40,14 +40,20 @@ jobs:
     name: Deploy
     runs-on: [self-hosted, macOS, insight-mini]
     needs: test
-    if: github.ref == "refs/heads/main" && github.event_name == "push"
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Deploy app (gunicorn restart)
+        run: pip install -r requirements.txt gunicorn
+      - name: Deploy app to port 8888 (CF Tunnel apptest-mini)
         run: |
-          pkill -f "gunicorn.*app" || true
-          nohup gunicorn -w 2 -b 0.0.0.0:5000 app:app > /tmp/app.log 2>&1 &
-          sleep 2
-          curl -sf http://localhost:5000/health && echo "Deploy OK"
+          pkill -f "gunicorn.*app:app" || true
+          sleep 1
+          nohup gunicorn -w 2 -b 0.0.0.0:8888 --timeout 30 app:app > /tmp/apptest-deploy.log 2>&1 &
+          sleep 3
+          curl -sf http://localhost:8888/health && echo "Deploy OK on :8888"
+      - name: Smoke test
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:8888/)
+          [ "$STATUS" = "200" ] && echo "Smoke OK: HTTP $STATUS" || { echo "FAIL: HTTP $STATUS"; exit 1; }
+
