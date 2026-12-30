@@ -1,0 +1,225 @@
+name: AI Review Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  load-and-scan:
+    name: Load Test + Static Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      k6_p95_ms: ${{ steps.k6.outputs.p95_ms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install app dependencies
+        run: |
+          pip install -r requirements.txt gunicorn
+
+      - name: Start app (gunicorn background)
+        run: |
+          nohup python -m gunicorn -w 2 -b 127.0.0.1:8000 app:app > /tmp/app.log 2>&1 &
+          echo $! > /tmp/app.pid
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              echo "App up."
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8000/health || { echo "App failed to boot"; cat /tmp/app.log; exit 1; }
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Write k6 scenario
+        run: |
+          cat > /tmp/loadtest.js << 'EOF'
+          import http from 'k6/http';
+          import { sleep, check } from 'k6';
+          export const options = {
+            stages: [
+              { duration: '30s', target: 10 },
+              { duration: '60s', target: 50 },
+              { duration: '30s', target: 0 },
+            ],
+            thresholds: { http_req_failed: ['rate<0.05'] },
+          };
+          export default function () {
+            const r = http.get('http://127.0.0.1:8000/');
+            check(r, { 'status 200': (res) => res.status === 200 });
+            sleep(0.2);
+          }
+          EOF
+
+      - name: Run k6 (ramp 1->50 VUs, 2 min)
+        id: k6
+        run: |
+          k6 run --summary-export=/tmp/k6-report.json /tmp/loadtest.js || true
+          P95=$(python -c "import json; d=json.load(open('/tmp/k6-report.json')); print(int(d['metrics']['http_req_duration']['p(95)']))" 2>/dev/null || echo "0")
+          echo "p95_ms=$P95" >> "$GITHUB_OUTPUT"
+          echo "k6 p95=${P95}ms"
+          # Peak RSS of gunicorn
+          ps -o rss= -p "$(cat /tmp/app.pid)" || true
+
+      - name: Stop app
+        if: always()
+        run: |
+          kill "$(cat /tmp/app.pid)" 2>/dev/null || true
+
+      - name: Install semgrep
+        run: pip install semgrep
+
+      - name: Run semgrep
+        run: |
+          semgrep ci --config auto --json --output /tmp/semgrep.json || true
+          echo "semgrep exit captured."
+
+      - name: Trivy filesystem scan (no Dockerfile in repo)
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy fs --format json --output /tmp/trivy.json . || true
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-reports
+          path: |
+            /tmp/k6-report.json
+            /tmp/semgrep.json
+            /tmp/trivy.json
+          if-no-files-found: warn
+
+  ai-review:
+    name: AI Review (Haiku + optional Sonnet escalation)
+    runs-on: ubuntu-latest
+    needs: load-and-scan
+    timeout-minutes: 10
+    outputs:
+      verdict_json: ${{ steps.review.outputs.verdict_json }}
+      diff_sha: ${{ steps.hashes.outputs.diff_sha }}
+      readme_sha: ${{ steps.hashes.outputs.readme_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SDK
+        run: pip install anthropic==0.39.0
+
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        with:
+          name: scan-reports
+          path: /tmp/reports
+
+      - name: Check ANTHROPIC_API_KEY present
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::error::ANTHROPIC_API_KEY secret is missing. Needs real key — the review gate cannot run."
+            exit 1
+          fi
+          # Stub keys are typically short/non-functional; the SDK call will surface errors.
+          echo "key present (len=${#ANTHROPIC_API_KEY})"
+
+      - name: Compute diff
+        run: |
+          git fetch origin main --depth=50
+          git diff origin/main...HEAD > /tmp/pr.diff
+          wc -c /tmp/pr.diff
+
+      - name: Hash inputs
+        id: hashes
+        run: |
+          DSHA=$(sha256sum /tmp/pr.diff | awk '{print $1}')
+          RSHA=$(sha256sum README.md | awk '{print $1}')
+          echo "diff_sha=$DSHA" >> "$GITHUB_OUTPUT"
+          echo "readme_sha=$RSHA" >> "$GITHUB_OUTPUT"
+
+      - name: Run AI reviewer
+        id: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          K6_P95_MS: ${{ needs.load-and-scan.outputs.k6_p95_ms }}
+        run: |
+          python scripts/ai-review.py \
+            --diff /tmp/pr.diff \
+            --readme README.md \
+            --k6 /tmp/reports/k6-report.json \
+            --semgrep /tmp/reports/semgrep.json \
+            --trivy /tmp/reports/trivy.json \
+            --out /tmp/verdict.json
+          cat /tmp/verdict.json
+          # Flatten to single-line for output
+          VERDICT_JSON=$(python -c "import json; print(json.dumps(json.load(open('/tmp/verdict.json'))))")
+          echo "verdict_json<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$VERDICT_JSON" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verdict
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-verdict
+          path: /tmp/verdict.json
+
+      - name: Enforce verdict
+        run: |
+          python - << 'PY'
+          import json, sys
+          v = json.load(open('/tmp/verdict.json'))
+          print("Verdict:", v)
+          if v.get("verdict") == "fail" or v.get("blockers"):
+              print("::error::AI review BLOCKED this PR")
+              sys.exit(1)
+          PY
+
+  evaluator:
+    name: Evaluator (second-pass anti-injection)
+    runs-on: ubuntu-latest
+    needs: ai-review
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SDK
+        run: pip install anthropic==0.39.0
+
+      - name: Run evaluator
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          VERDICT_JSON: ${{ needs.ai-review.outputs.verdict_json }}
+          DIFF_SHA: ${{ needs.ai-review.outputs.diff_sha }}
+          README_SHA: ${{ needs.ai-review.outputs.readme_sha }}
+        run: |
+          python scripts/evaluator.py
